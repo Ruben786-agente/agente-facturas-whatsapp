@@ -391,6 +391,12 @@ def _describir(s):
         huecos = resumen.get("_huecos") or []
         necesita = dudosas or sin_id or resumen.get("error") or resumen.get("en_espera") or huecos
         detalle = "Mírelas en el panel: lo que está en Revisión o Sin identificar necesita su decisión." if (dudosas or sin_id) else None
+        if buenas:    # hoja de cuadre del lote: cuántas coinciden con el texto del propio PDF y cuánto suman
+            conf = resumen.get("_confirmadas", 0)
+            suma = f"{resumen.get('_suma', 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            cuadre = (f"Cuadre: {conf} de las {buenas} anotadas coinciden con el texto del propio PDF (total, número y NIF); "
+                      f"las otras {buenas - conf} son fotos, escaneos o no coinciden del todo, y conviene comprobarlas. Suma de los totales anotados: {suma} €.")
+            detalle = f"{detalle} {cuadre}" if detalle else cuadre
         if huecos:
             aviso = ("Faltan estos números en la numeración de facturas emitidas: " + ", ".join(huecos[:12])
                      + (f" y {len(huecos) - 12} más" if len(huecos) > 12 else "")

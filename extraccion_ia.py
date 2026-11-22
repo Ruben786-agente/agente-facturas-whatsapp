@@ -471,7 +471,14 @@ def _corregir_emisor_releyendo(contenido: bytes, r: dict) -> dict:
 
 def extraer_factura(contenido: bytes) -> dict:
     base = _completar_cif_emisor(contenido, _extraer_factura_con_refuerzo(contenido))
-    return _completar_cliente(contenido, _corregir_emisor_releyendo(contenido, base))
+    r = _completar_cliente(contenido, _corregir_emisor_releyendo(contenido, base))
+    try:   # solo anota si el total, nº y NIF coinciden con el texto del PDF; no cambia nada más
+        from verificacion_texto import verificar
+        if isinstance(r, dict) and not r.get("_lectura_fallida"):
+            r = {**r, "_verificacion": verificar(contenido, r).get("estado")}
+    except Exception:
+        log.debug("No se pudo comprobar la lectura contra el texto del PDF")
+    return r
 
 
 def _extraer_factura_con_refuerzo(contenido: bytes) -> dict:

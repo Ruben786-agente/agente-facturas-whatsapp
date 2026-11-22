@@ -158,6 +158,13 @@ def procesar_entrada(storage, tenant_id, proveedor, max_archivos=None):
         for r in resultados:
             clave = (r or {}).get("accion") or "error"
             cuentas[clave] = cuentas.get(clave, 0) + 1
+            if clave == "procesada":     # datos para la hoja de cuadre del lote
+                try:
+                    cuentas["_suma"] = round(cuentas.get("_suma", 0) + float(r.get("total") or 0), 2)
+                    if r.get("verificacion") == "confirmada":
+                        cuentas["_confirmadas"] = cuentas.get("_confirmadas", 0) + 1
+                except (TypeError, ValueError):
+                    pass
         if desde is not None:   # huecos en la numeración de las ventas del propio cliente (solo un aviso)
             try:
                 from basededatos import huecos_de_serie

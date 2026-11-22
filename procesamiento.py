@@ -329,7 +329,8 @@ def _guardar_factura(storage, tenant_id, empresa, nombre, contenido, factura, re
     else:
         storage.subir_archivo(empresa["carpeta_excel_id"], nombre_excel, nuevo_excel)
         guardar_factura_procesada(**registro)
-    return {"accion": "procesada", "empresa": empresa["nombre"], "cif": empresa["cif_nif"], "excel": nombre_excel}
+    return {"accion": "procesada", "empresa": empresa["nombre"], "cif": empresa["cif_nif"], "excel": nombre_excel,
+            "verificacion": factura.get("_verificacion"), "total": total}
 
 
 def procesar_documento(storage, tenant_id, contenido, nombre_original, extraer=None, diferir_dudosas=False):
