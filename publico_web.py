@@ -304,6 +304,12 @@ _CUERPO_INICIO = """
   </div>
 </section>
 
+<section class="p-sec" id="factura-electronica">
+  <h2>Factura electr&oacute;nica obligatoria: prepare su gestor&iacute;a</h2>
+  <p class="intro">Seg&uacute;n el calendario previsto, la factura electr&oacute;nica entre empresas ser&aacute; obligatoria en octubre de 2027 para las que facturan m&aacute;s de 8 millones de euros, y en octubre de 2028 para el resto de pymes y aut&oacute;nomos. Cuando llegue, sus clientes le enviar&aacute;n m&aacute;s facturas por correo y menos en papel.</p>
+  <p class="intro">El agente recoge cada factura que llega al correo, la anota en el Excel con el formato de su programa contable y la archiva en la carpeta de cada cliente. As&iacute; su equipo deja de teclear y solo revisa lo dudoso.</p>
+</section>
+
 <section class="p-sec">
   <h2>Lo que hace por usted</h2>
   <div class="rejilla">
