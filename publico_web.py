@@ -241,7 +241,8 @@ def _faq_json_ld(plantilla_html):
 def _json_ld_inicio(plantilla_html):
     import json
     grafo = {"@context": "https://schema.org", "@graph": [
-        {"@type": "Organization", "@id": "{URL}/#org", "name": "Agente Facturas", "url": "{URL}/"},
+        {"@type": "Organization", "@id": "{URL}/#org", "name": "Agente Facturas", "url": "{URL}/",
+         "logo": "{URL}/icono-512.png"},
         {"@type": "SoftwareApplication", "name": "Agente Facturas", "url": "{URL}/",
          "applicationCategory": "BusinessApplication", "operatingSystem": "Web",
          "inLanguage": "es-ES",
@@ -589,6 +590,26 @@ def _no_indexar(resp):
     if request.path.startswith(_NO_INDEXAR):
         resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     return resp
+
+
+_ICONOS = {"favicon.ico": "image/x-icon", "icono-48.png": "image/png", "icono-192.png": "image/png",
+           "icono-512.png": "image/png", "icono.svg": "image/svg+xml"}
+
+
+def _servir_icono(nombre):
+    """Iconos como archivos con su propia dirección: Google no usa los iconos incrustados en la página."""
+    ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "iconos", nombre)
+    if not os.path.exists(ruta):
+        abort(404)
+    with open(ruta, "rb") as f:
+        resp = Response(f.read(), mimetype=_ICONOS[nombre])
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+for _n in _ICONOS:
+    bp_publico.add_url_rule("/" + _n, endpoint="icono_" + _n.replace(".", "_").replace("-", "_"),
+                            view_func=(lambda n=_n: _servir_icono(n)))
 
 
 @bp_publico.route("/robots.txt")
