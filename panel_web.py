@@ -170,6 +170,8 @@ PLANTILLA_PANEL = pagina("Panel", """
 
   <section class="seccion">
     <div class="seccion-cab"><h2>Qué tiene que revisar</h2>{% if atencion %}<span class="cuenta">{{ atencion|length }}</span>{% endif %}</div>
+    {% if resumen.REVISION and resumen.REVISION > 1 %}<form method="post" action="{{ url_for('revision.quitar_todas') }}" style="margin:0 0 12px;"><button class="btn discreto" type="submit"
+      onclick="return confirm('Esto quita de la lista las {{ resumen.REVISION }} facturas en revisión SIN añadirlas al Excel. Puede restaurarlas una a una durante 30 días. ¿Seguro?');">Quitar de la lista las {{ resumen.REVISION }} en revisión (sin añadir)</button></form>{% endif %}
     {% if atencion %}
     <div class="tabla"><table class="apilable">
       <tr><th>Documento</th><th>Fecha</th><th class="num">Total</th><th>Estado y motivo</th><th>Acciones</th></tr>

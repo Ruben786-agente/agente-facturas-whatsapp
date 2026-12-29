@@ -68,6 +68,17 @@ def revisada(factura_id):
     return redirect(url_for("panel.panel"))
 
 
+@bp_revision.route("/revision/quitar-todas", methods=["POST"])
+@login_requerido
+def quitar_todas():
+    from basededatos import marcar_todas_revisadas
+    n = marcar_todas_revisadas(session["tenant_id"])
+    if n:
+        registrar_actividad(session["tenant_id"], "Facturas quitadas de la lista de golpe", f"{n} facturas (se pueden restaurar 30 días)")
+        flash(f"Quitadas {n} facturas de la lista, sin añadirlas al Excel. Si se arrepiente, puede restaurarlas una a una durante 30 días desde «Quitadas de la lista».")
+    return redirect(url_for("panel.panel"))
+
+
 @bp_revision.route("/sin-identificar/<documento_id>/revisado", methods=["POST"])
 @login_requerido
 def sin_identificar_revisado(documento_id):

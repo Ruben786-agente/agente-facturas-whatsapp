@@ -1671,6 +1671,22 @@ def marcar_revisada(tenant_id, factura_id, descartada=False):
         session.close()
 
 
+def marcar_todas_revisadas(tenant_id):
+    """Quita de golpe, sin añadirlas al Excel, todas las facturas que esperan revisión; se pueden restaurar 30 días.
+    Devuelve cuántas ha quitado."""
+    session = _obtener_session()
+    try:
+        ahora = datetime.now(timezone.utc)
+        filas = session.query(FacturaCache).filter_by(tenant_id=tenant_id, destino="REVISION").all()
+        for f in filas:
+            f.destino = "REVISADA"
+            f.descartada_en = ahora
+        session.commit()
+        return len(filas)
+    finally:
+        session.close()
+
+
 PLAZO_RESTAURAR_DIAS = 30
 ACTIVIDAD_DIAS = 90
 
