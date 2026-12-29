@@ -462,13 +462,87 @@ def informe_comprobacion():
     return render_template_string(PLANTILLA_INFORME, i=i, etiqueta=etiqueta, mensaje_falta=mensaje_falta)
 
 
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _tandas_abiertas(storage, tenant_id, empresa, periodo_texto, pendientes=None):
+    """[(tanda, contenido)] de los Excel de compras/ventas abiertos de un cliente y periodo (los que aún no se han descargado)."""
+    from basededatos import tandas_pendientes
+    from periodo_fiscal import periodo_a_slug
+    slug = periodo_a_slug(periodo_efectivo(tenant_id, empresa["cif_nif"], periodo_texto))
+    grupo = (pendientes if pendientes is not None else tandas_pendientes(tenant_id)).get((empresa["cif_nif"], slug), [])
+    salida = []
+    for t in grupo:
+        if t["cerrada_en"] is not None:
+            continue
+        archivo = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], t["nombre"])
+        if archivo:
+            salida.append((t, storage.descargar_archivo(archivo.id)))
+    return salida
+
+
+def _archivos_tandas(programa, items):
+    """(archivos, convertido): los ficheros a entregar para unos Excel de tanda. Siempre uno de compras y otro de ventas, nunca juntos.
+    Para ContaSOL, Sage 50 y Holded van además sus ficheros de importación y el LEEME."""
+    from exportadores import convertir
+    from generar_excel_mieos import juntar_tandas
+    res = None
+    try:
+        res = convertir(programa, juntar_tandas([(t["tipo"], c) for t, c in items]))
+    except Exception:
+        log.exception("No se pudo convertir el Excel al formato del programa contable; se entrega el de miEOS")
+    if res:
+        archivos, leeme = res
+        return [("LEEME.txt", leeme)] + list(archivos) + [("original_" + t["nombre"], c) for t, c in items], True
+    return [(t["nombre"], c) for t, c in items], False
+
+
+def _archivos_antiguo(programa, nombre, contenido):
+    """Lo mismo para el Excel acumulado de antes (COMPRAS y VENTAS en dos hojas): miEOS sale en dos archivos separados."""
+    from exportadores import convertir
+    from generar_excel_mieos import separar_por_tipo
+    res = None
+    try:
+        res = convertir(programa, contenido)
+    except Exception:
+        log.exception("No se pudo convertir el Excel antiguo al formato del programa contable")
+    if res:
+        archivos, leeme = res
+        return [("LEEME.txt", leeme)] + list(archivos) + [("original_" + nombre, contenido)], True
+    resto = nombre[len("Export_"):] if nombre.startswith("Export_") else nombre
+    return [(("Compras_" if tipo == "COMPRAS" else "Ventas_") + resto, b) for tipo, b in separar_por_tipo(contenido)], False
+
+
+def _entrega(archivos, convertido, base):
+    """Un solo Excel se entrega tal cual; varios, en un ZIP."""
+    if not convertido and len(archivos) == 1:
+        return send_file(BytesIO(archivos[0][1]), as_attachment=True, download_name=archivos[0][0], mimetype=XLSX_MIME)
+    import zipfile
+    b = BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, c in archivos:
+            z.writestr(n, c)
+    b.seek(0)
+    return send_file(b, as_attachment=True, download_name=base + (" - importacion.zip" if convertido else ".zip"), mimetype="application/zip")
+
+
+def _antiguo(storage, tenant_id, empresa, periodo_texto):
+    """(nombre, contenido) del Excel acumulado de antes de ese cliente y periodo, o (None, None) si ya no está."""
+    for candidato in nombres_excel_posibles(empresa["cif_nif"], periodo_efectivo(tenant_id, empresa["cif_nif"], periodo_texto)):
+        archivo = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], candidato)
+        if archivo:
+            return candidato, storage.descargar_archivo(archivo.id)
+    return None, None
+
+
 @bp_revision.route("/descargar/excels")
 @login_requerido
 def descargar_excels():
-    """Descarga en un solo ZIP los Excel de todos los clientes de un periodo (mes o trimestre)."""
+    """Descarga en un solo ZIP los Excel nuevos de todos los clientes de un periodo (mes o trimestre)."""
     import time
     import zipfile
-    from basededatos import obtener_resumen_panel
+    from basededatos import obtener_resumen_panel, obtener_programa, tandas_pendientes, cerrar_tandas, periodos_con_tandas
+    from periodo_fiscal import periodo_a_slug
     clave = request.args.get("clave", "").strip()
     tenant_id = session["tenant_id"]
     datos = obtener_resumen_panel(tenant_id, trimestre=clave or None)
@@ -480,10 +554,9 @@ def descargar_excels():
     if not storage:
         flash("No hay almacenamiento conectado. Conéctelo en Conexiones.")
         return redirect(url_for("panel.panel"))
-    from basededatos import obtener_programa
-    from exportadores import convertir
     programa_t = obtener_programa(tenant_id)
-    inicio, buffer, faltan = time.time(), BytesIO(), []
+    pendientes, con_tandas = tandas_pendientes(tenant_id), periodos_con_tandas(tenant_id)
+    inicio, buffer, faltan, cerrar, n_archivos = time.time(), BytesIO(), [], [], 0
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
         for c in clientes:
             if time.time() - inicio > 90:   # el servidor corta las peticiones largas: lo que no cabe se avisa dentro del ZIP
@@ -493,32 +566,31 @@ def descargar_excels():
                 empresa = resolver_empresa_cliente_por_cif(tenant_id, [c["cif"]])
                 if not empresa or not empresa.get("carpeta_excel_id"):
                     raise RuntimeError("sin carpeta de Excel")
-                archivo, nombre = None, None
-                for candidato in nombres_excel_posibles(empresa["cif_nif"], periodo_efectivo(tenant_id, empresa["cif_nif"], c["periodo"])):
-                    archivo = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], candidato)
-                    if archivo:
-                        nombre = candidato
-                        break
-                if not archivo:
-                    raise RuntimeError("el Excel ya no está en la carpeta")
-                contenido_c = storage.descargar_archivo(archivo.id)
-                convertido = None
-                try:
-                    convertido = convertir(programa_t, contenido_c)
-                except Exception:
-                    log.exception("No se pudo convertir el Excel de un cliente al formato del programa")
-                if convertido:
-                    carpeta = nombre.rsplit(".", 1)[0] + "/"
-                    for n_c, b_c in convertido[0]:
-                        z.writestr(carpeta + n_c, b_c)
-                    z.writestr(carpeta + "LEEME.txt", convertido[1])
+                slug = periodo_a_slug(periodo_efectivo(tenant_id, empresa["cif_nif"], c["periodo"]))
+                items = _tandas_abiertas(storage, tenant_id, empresa, c["periodo"], pendientes)
+                if items:
+                    archivos, convertido = _archivos_tandas(programa_t, items)
+                    cerrar += [t["id"] for t, _ in items]
+                elif (empresa["cif_nif"], slug) in con_tandas:
+                    continue   # todo lo de este cliente ya está descargado
                 else:
-                    z.writestr(nombre, contenido_c)
+                    nombre, contenido_c = _antiguo(storage, tenant_id, empresa, c["periodo"])
+                    if not nombre:
+                        raise RuntimeError("el Excel ya no está en la carpeta")
+                    archivos, convertido = _archivos_antiguo(programa_t, nombre, contenido_c)
+                carpeta = f"{empresa['cif_nif']}_{slug}/"
+                for n_c, b_c in archivos:
+                    z.writestr(carpeta + n_c, b_c)
+                    n_archivos += 1
             except Exception as e:
                 log.warning("No se pudo añadir el Excel de un cliente al ZIP: %s", e)
                 faltan.append(f"{c['empresa']} ({c['cif']}): no se ha podido descargar")
         if faltan:
             z.writestr("LEEME.txt", "No se han incluido estos Excel:\n" + "\n".join(faltan) + "\n")
+    if not n_archivos and not faltan:
+        flash("No hay Excel nuevos que descargar: todo lo de este periodo ya está descargado.")
+        return redirect(url_for("panel.panel"))
+    cerrar_tandas(tenant_id, cerrar)
     buffer.seek(0)
     return send_file(buffer, as_attachment=True, download_name=f"Excel_{clave or 'todos'}.zip", mimetype="application/zip")
 
@@ -526,41 +598,91 @@ def descargar_excels():
 @bp_revision.route("/descargar/excel")
 @login_requerido
 def descargar_excel():
-    """Descarga el Excel de un cliente y periodo a través del agente: no hace falta abrir OneDrive ni Google Drive."""
-    empresa = resolver_empresa_cliente_por_cif(session["tenant_id"], [request.args.get("cif", "")])
+    """Descarga los Excel nuevos (uno de compras y otro de ventas) de un cliente y periodo a través del agente.
+    Al descargarlos se cierran: las facturas que lleguen después irán a otros Excel y no se duplicarán asientos al importar."""
+    from basededatos import cerrar_tandas, hay_tandas
+    from periodo_fiscal import periodo_a_slug
+    tenant_id = session["tenant_id"]
+    empresa = resolver_empresa_cliente_por_cif(tenant_id, [request.args.get("cif", "")])
     if not empresa or not empresa.get("carpeta_excel_id"):
         return redirect(url_for("panel.panel"))
-    nombres = nombres_excel_posibles(empresa["cif_nif"], periodo_efectivo(session["tenant_id"], empresa["cif_nif"], request.args.get("periodo", "")))
+    periodo = request.args.get("periodo", "")
     try:
-        storage = _storage(session["tenant_id"])
+        storage = _storage(tenant_id)
         if not storage:
             raise RuntimeError("No hay almacenamiento conectado")
-        archivo, nombre = None, nombres[0]
-        for candidato in nombres:
-            archivo = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], candidato)
-            if archivo:
-                nombre = candidato
-                break
-        if not archivo:
+        from basededatos import obtener_programa
+        programa = obtener_programa(tenant_id)
+        items = _tandas_abiertas(storage, tenant_id, empresa, periodo)
+        if items:
+            archivos, convertido = _archivos_tandas(programa, items)
+            base = f"Excel_{empresa['cif_nif']}_{periodo_a_slug(periodo_efectivo(tenant_id, empresa['cif_nif'], periodo))}"
+            respuesta = _entrega(archivos, convertido, base)
+            cerrar_tandas(tenant_id, [t["id"] for t, _ in items])
+            return respuesta
+        slug = periodo_a_slug(periodo_efectivo(tenant_id, empresa["cif_nif"], periodo))
+        if hay_tandas(tenant_id, empresa["cif_nif"], slug):
+            flash("No hay Excel nuevos: todo lo de este cliente ya está descargado. Si necesita volver a bajar uno, use «Descargar otra vez».")
+            return redirect(url_for("panel.panel"))
+        nombre, contenido = _antiguo(storage, tenant_id, empresa, periodo)
+        if not nombre:
             flash("Ese Excel ya no está en la carpeta (puede que lo haya retirado). Las facturas nuevas irán a uno nuevo.")
             return redirect(url_for("panel.panel"))
-        contenido = storage.descargar_archivo(archivo.id)
+        archivos, convertido = _archivos_antiguo(programa, nombre, contenido)
+        return _entrega(archivos, convertido, nombre.rsplit(".", 1)[0])
     except Exception:
         log.exception("No se pudo descargar el Excel")
         flash("No se ha podido descargar el Excel. Compruebe que el almacenamiento sigue conectado en Conexiones.")
         return redirect(url_for("panel.panel"))
-    paquete = None
+
+
+@bp_revision.route("/descargar/tanda/<tanda_id>")
+@login_requerido
+def descargar_tanda(tanda_id):
+    """Vuelve a descargar un Excel que ya se había descargado y aún no se ha marcado como importado."""
+    from basededatos import obtener_tanda, obtener_programa
+    tenant_id = session["tenant_id"]
+    t = obtener_tanda(tenant_id, tanda_id)
+    empresa = resolver_empresa_cliente_por_cif(tenant_id, [t["cif"]]) if t else None
+    if not t or not empresa or not empresa.get("carpeta_excel_id"):
+        return redirect(url_for("panel.panel"))
     try:
-        from basededatos import obtener_programa
-        from exportadores import paquete_zip
-        paquete = paquete_zip(obtener_programa(session["tenant_id"]), contenido, nombre)
+        storage = _storage(tenant_id)
+        archivo = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], t["nombre"]) if storage else None
+        if not archivo:
+            flash("Ese Excel ya no está en la carpeta (puede que lo haya retirado).")
+            return redirect(url_for("panel.panel"))
+        archivos, convertido = _archivos_tandas(obtener_programa(tenant_id), [(t, storage.descargar_archivo(archivo.id))])
+        return _entrega(archivos, convertido, t["nombre"].rsplit(".", 1)[0])
     except Exception:
-        log.exception("No se pudo convertir el Excel al formato del programa contable; se entrega el de miEOS")
-    if paquete:
-        return send_file(BytesIO(paquete), as_attachment=True, download_name=nombre.rsplit(".", 1)[0] + " - importacion.zip",
-                         mimetype="application/zip")
-    return send_file(BytesIO(contenido), as_attachment=True, download_name=nombre,
-                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        log.exception("No se pudo volver a descargar el Excel")
+        flash("No se ha podido descargar el Excel. Compruebe que el almacenamiento sigue conectado en Conexiones.")
+        return redirect(url_for("panel.panel"))
+
+
+@bp_revision.route("/excel/<tanda_id>/importado", methods=["POST"])
+@login_requerido
+def tanda_importada(tanda_id):
+    from basededatos import marcar_tanda_importada
+    if marcar_tanda_importada(session["tenant_id"], tanda_id):
+        registrar_actividad(session["tenant_id"], "Excel marcado como importado", f"Excel {tanda_id[:8]}")
+        flash("Hecho: ese Excel ya no aparece en la lista. El archivo sigue en su carpeta por si lo necesita.")
+    return redirect(url_for("panel.panel"))
+
+
+@bp_revision.route("/excel/antiguo/importado", methods=["POST"])
+@login_requerido
+def antiguo_importado():
+    from basededatos import marcar_antiguo_importado
+    from periodo_fiscal import periodo_a_slug
+    tenant_id = session["tenant_id"]
+    empresa = resolver_empresa_cliente_por_cif(tenant_id, [request.form.get("cif", "")])
+    if empresa:
+        slug = periodo_a_slug(periodo_efectivo(tenant_id, empresa["cif_nif"], request.form.get("periodo", "")))
+        marcar_antiguo_importado(tenant_id, empresa["cif_nif"], slug)
+        registrar_actividad(tenant_id, "Excel anterior marcado como importado", f"{empresa['nombre']} · {slug}")
+        flash("Hecho: ese Excel ya no aparece en la lista. El archivo sigue en su carpeta por si lo necesita.")
+    return redirect(url_for("panel.panel"))
 
 
 # ---------------------------------------------------------------------------

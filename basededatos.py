@@ -115,6 +115,24 @@ class FacturaCache(Base):
     procesada_en = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class TandaExcel(Base):
+    """Un Excel de importación (solo compras o solo ventas) de un cliente y periodo. Está «abierto» mientras recibe facturas;
+    al descargarlo se cierra y las siguientes facturas van a otro Excel nuevo; «Ya importado» lo quita de la lista.
+    tipo ANTIGUO (numero 0) solo sirve para anotar que el Excel acumulado de antes ya se importó."""
+    __tablename__ = "tandas_excel"
+    __table_args__ = (UniqueConstraint("tenant_id", "cif_empresa", "periodo", "tipo", "numero", name="uq_tanda_excel"),)
+    id = _uuid_column()
+    tenant_id = Column(String(36), ForeignKey("gestorias.tenant_id"), nullable=False)
+    cif_empresa = Column(String, nullable=False)
+    periodo = Column(String, nullable=False)   # el trozo del nombre del Excel: 2026-10, Trimestre_1_2026...
+    tipo = Column(String, nullable=False)      # COMPRAS | VENTAS | ANTIGUO
+    numero = Column(Integer, nullable=False, default=1)
+    nombre = Column(String, nullable=False)
+    creada_en = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    cerrada_en = Column(DateTime(timezone=True))
+    importada_en = Column(DateTime(timezone=True))
+
+
 class ProveedorAprendido(Base):
     """CIF que la gestoría confirmó a mano para un proveedor. Cada gestoría tiene los suyos."""
     __tablename__ = "proveedores_aprendidos"
@@ -494,7 +512,7 @@ def eliminar_gestoria(tenant_id):
             session.query(EstadoSondeo).filter(EstadoSondeo.empresa_cliente_id.in_(ids_empresas)).delete(synchronize_session=False)
         for modelo in (FacturaCache, CorreoProcesado, CorreoIntento, DocumentoVisto, EstadoCorreo,
                        DocumentoSinIdentificar, Aviso, NotificacionEnviada, NumeroWhatsapp,
-                       CredencialAlmacenamiento, CarpetaEntrada, EmpresaCliente):
+                       CredencialAlmacenamiento, CarpetaEntrada, TandaExcel, EmpresaCliente):
             session.query(modelo).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
         session.query(Gestoria).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
         session.commit()
@@ -1666,6 +1684,154 @@ def marcar_revisada(tenant_id, factura_id, descartada=False):
         if descartada:
             f.descartada_en = datetime.now(timezone.utc)
         session.commit()
+        return True
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
+# Excel por tanda (ver TandaExcel)
+# ---------------------------------------------------------------------------
+
+def _tanda_a_dict(t):
+    return {"id": t.id, "cif": t.cif_empresa, "periodo": t.periodo, "tipo": t.tipo, "numero": t.numero, "nombre": t.nombre,
+            "creada_en": t.creada_en, "cerrada_en": t.cerrada_en, "importada_en": t.importada_en}
+
+
+def tanda_abierta(tenant_id, cif_empresa, periodo, tipo):
+    """El Excel (de compras o de ventas) que está recibiendo facturas de ese cliente y periodo; si todos están cerrados, abre uno nuevo.
+    'periodo' es el texto del periodo («Octubre 2026»). Devuelve {"id", "nombre", "numero"}."""
+    from sqlalchemy.exc import IntegrityError
+    from periodo_fiscal import nombre_tanda, periodo_a_slug
+    slug = periodo_a_slug(periodo)
+    for _ in range(3):
+        session = _obtener_session()
+        try:
+            filas = (session.query(TandaExcel).filter_by(tenant_id=tenant_id, cif_empresa=cif_empresa, periodo=slug, tipo=tipo)
+                     .order_by(TandaExcel.numero).all())
+            abierta = next((t for t in reversed(filas) if t.cerrada_en is None), None)
+            if abierta:
+                return {"id": abierta.id, "nombre": abierta.nombre, "numero": abierta.numero}
+            numero = (filas[-1].numero + 1) if filas else 1
+            nueva = TandaExcel(tenant_id=tenant_id, cif_empresa=cif_empresa, periodo=slug, tipo=tipo, numero=numero,
+                               nombre=nombre_tanda(tipo, cif_empresa, periodo, numero))
+            session.add(nueva)
+            try:
+                session.commit()
+            except IntegrityError:   # otro proceso la creó a la vez: se vuelve a mirar
+                session.rollback()
+                continue
+            return {"id": nueva.id, "nombre": nueva.nombre, "numero": nueva.numero}
+        finally:
+            session.close()
+    raise RuntimeError("No se ha podido abrir el Excel de la tanda")
+
+
+def tandas_pendientes(tenant_id):
+    """Los Excel de importación que aún no se han marcado como importados, por cliente y periodo: {(cif, periodo): [tanda, ...]}."""
+    session = _obtener_session()
+    try:
+        filas = (session.query(TandaExcel).filter(TandaExcel.tenant_id == tenant_id, TandaExcel.tipo.in_(("COMPRAS", "VENTAS")),
+                                                  TandaExcel.importada_en.is_(None))
+                 .order_by(TandaExcel.periodo, TandaExcel.tipo, TandaExcel.numero).all())
+        grupos = {}
+        for t in filas:
+            grupos.setdefault((t.cif_empresa, t.periodo), []).append(_tanda_a_dict(t))
+        return grupos
+    finally:
+        session.close()
+
+
+def periodos_con_tandas(tenant_id):
+    """{(cif, periodo)} que ya trabajan con Excel por tanda (aunque estén todos importados)."""
+    session = _obtener_session()
+    try:
+        return {(c, p) for c, p in session.query(TandaExcel.cif_empresa, TandaExcel.periodo).filter(
+            TandaExcel.tenant_id == tenant_id, TandaExcel.tipo.in_(("COMPRAS", "VENTAS"))).distinct().all()}
+    finally:
+        session.close()
+
+
+def nombres_de_tandas(tenant_id, cif_empresa, periodos_slug):
+    """Nombres de todos los Excel de tanda de ese cliente en esos periodos (importados o no): sirven para calcular impuestos."""
+    session = _obtener_session()
+    try:
+        return [n for (n,) in session.query(TandaExcel.nombre).filter(
+            TandaExcel.tenant_id == tenant_id, TandaExcel.cif_empresa == cif_empresa, TandaExcel.periodo.in_(list(periodos_slug)),
+            TandaExcel.tipo.in_(("COMPRAS", "VENTAS"))).all()]
+    finally:
+        session.close()
+
+
+def hay_tandas(tenant_id, cif_empresa, periodo_slug):
+    """True si ese cliente y periodo ya trabajan con Excel por tanda (aunque estén todos importados)."""
+    session = _obtener_session()
+    try:
+        return session.query(TandaExcel.id).filter(TandaExcel.tenant_id == tenant_id, TandaExcel.cif_empresa == cif_empresa,
+                                                   TandaExcel.periodo == periodo_slug, TandaExcel.tipo.in_(("COMPRAS", "VENTAS"))).first() is not None
+    finally:
+        session.close()
+
+
+def obtener_tanda(tenant_id, tanda_id):
+    session = _obtener_session()
+    try:
+        t = session.query(TandaExcel).filter_by(id=tanda_id, tenant_id=tenant_id).first()
+        return _tanda_a_dict(t) if t else None
+    finally:
+        session.close()
+
+
+def cerrar_tandas(tenant_id, ids):
+    """Las marca como descargadas: las facturas que lleguen después irán a otro Excel."""
+    if not ids:
+        return
+    session = _obtener_session()
+    try:
+        ahora = datetime.now(timezone.utc)
+        for t in session.query(TandaExcel).filter(TandaExcel.tenant_id == tenant_id, TandaExcel.id.in_(list(ids)),
+                                                  TandaExcel.cerrada_en.is_(None)).all():
+            t.cerrada_en = ahora
+        session.commit()
+    finally:
+        session.close()
+
+
+def marcar_tanda_importada(tenant_id, tanda_id):
+    session = _obtener_session()
+    try:
+        t = session.query(TandaExcel).filter_by(id=tanda_id, tenant_id=tenant_id).first()
+        if not t:
+            return False
+        ahora = datetime.now(timezone.utc)
+        t.cerrada_en = t.cerrada_en or ahora   # si lo cogió directamente de su carpeta, también se cierra
+        t.importada_en = ahora
+        session.commit()
+        return True
+    finally:
+        session.close()
+
+
+def antiguos_importados(tenant_id):
+    """{(cif, periodo)} de los Excel acumulados de antes que la gestoría ya ha marcado como importados."""
+    session = _obtener_session()
+    try:
+        return {(t.cif_empresa, t.periodo) for t in session.query(TandaExcel).filter_by(tenant_id=tenant_id, tipo="ANTIGUO").all()}
+    finally:
+        session.close()
+
+
+def marcar_antiguo_importado(tenant_id, cif_empresa, periodo_slug):
+    from sqlalchemy.exc import IntegrityError
+    session = _obtener_session()
+    try:
+        ahora = datetime.now(timezone.utc)
+        session.add(TandaExcel(tenant_id=tenant_id, cif_empresa=cif_empresa, periodo=periodo_slug, tipo="ANTIGUO", numero=0,
+                               nombre="(Excel acumulado anterior)", cerrada_en=ahora, importada_en=ahora))
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
         return True
     finally:
         session.close()

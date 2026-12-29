@@ -35,7 +35,8 @@ from basededatos import (
 )
 from clasificador_documentos import es_ticket, nombre_archivo_destino, procesar_ticket
 from extraccion_ia import extraer_factura, factura_a_ticket_ligero, _detectar_media_type, ServicioIANoDisponible
-from generar_excel_mieos import anadir_factura_a_excel
+from generar_excel_mieos import clasificar_factura, anadir_filas_a_tanda
+from basededatos import tanda_abierta
 from onboarding import alta_empresa_cliente, preparar_gestoria, reparar_empresa
 from periodo_fiscal import periodo_para, nombre_excel as nombre_del_excel
 
@@ -291,25 +292,26 @@ def _guardar_factura(storage, tenant_id, empresa, nombre, contenido, factura, re
             return {"accion": "revision", "motivo": "fecha de la factura ilegible"}
         return _a_revision(storage, tenant_id, empresa, nombre, contenido, factura, "fecha de la factura ilegible")
 
-    nombre_excel = nombre_del_excel(empresa["cif_nif"], periodo)
     lote = _LOTE.get()
-    if lote:
-        contenido_excel = lote.excel(empresa["carpeta_excel_id"], nombre_excel)
-    else:
-        existente = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], nombre_excel)
-        contenido_excel = storage.descargar_archivo(existente.id) if existente else None
-
-    nuevo_excel, resultado = anadir_factura_a_excel(
-        contenido_excel, cif_empresa=empresa["cif_nif"], nombre_empresa=empresa["nombre"],
-        periodo=periodo, factura=factura,
-    )
-    if resultado["ok"] and contenido_excel and numero:
-        try:   # corte justo después de subir el Excel y antes de apuntar en la base de datos: la fila ya está, no se repite
-            from generar_excel_mieos import excel_contiene
-            if excel_contiene(contenido_excel, numero, total):
-                nuevo_excel = contenido_excel
-        except Exception:
-            log.exception("No se pudo comprobar si la factura ya estaba en el Excel")
+    tipo, filas = clasificar_factura(factura, empresa["cif_nif"], empresa["nombre"])
+    if tipo is None:
+        resultado, contenido_excel, nuevo_excel, nombre_excel = {"ok": False, "motivo": filas}, None, None, None
+    else:   # un Excel solo de compras o solo de ventas, el que esté abierto (ver TandaExcel)
+        nombre_excel = tanda_abierta(tenant_id, empresa["cif_nif"], periodo, tipo)["nombre"]
+        if lote:
+            contenido_excel = lote.excel(empresa["carpeta_excel_id"], nombre_excel)
+        else:
+            existente = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], nombre_excel)
+            contenido_excel = storage.descargar_archivo(existente.id) if existente else None
+        nuevo_excel = anadir_filas_a_tanda(contenido_excel, tipo, filas, empresa["cif_nif"], empresa["nombre"], periodo)
+        resultado = {"ok": True, "tipo": tipo}
+        if contenido_excel and numero:
+            try:   # corte justo después de subir el Excel y antes de apuntar en la base de datos: la fila ya está, no se repite
+                from generar_excel_mieos import excel_contiene
+                if excel_contiene(contenido_excel, numero, total):
+                    nuevo_excel = contenido_excel
+            except Exception:
+                log.exception("No se pudo comprobar si la factura ya estaba en el Excel")
     if not resultado["ok"]:
         if reintento:
             return {"accion": "revision", "motivo": resultado["motivo"]}

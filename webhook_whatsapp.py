@@ -20,7 +20,8 @@ from basededatos import (
 from clasificador_documentos import es_ticket, nombre_archivo_destino, procesar_ticket
 from almacenamiento import obtener_almacenamiento
 from almacenamiento_tenant import storage_para_tenant
-from generar_excel_mieos import anadir_factura_a_excel
+from generar_excel_mieos import clasificar_factura, anadir_filas_a_tanda
+from basededatos import tanda_abierta
 from periodo_fiscal import periodo_para, nombre_excel as nombre_del_excel
 from extraccion_ia import extraer_factura, factura_a_ticket_ligero
 
@@ -140,14 +141,15 @@ def _procesar_mensaje(phone_number_id, mensaje):
         return
 
     periodo = periodo_para(tenant["tenant_id"], factura["fecha_factura"], empresa["cif_nif"])
-    nombre_excel = nombre_del_excel(empresa["cif_nif"], periodo)
-    archivo_existente = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], nombre_excel)
-    contenido_existente = storage.descargar_archivo(archivo_existente.id) if archivo_existente else None
-
-    nuevo_contenido, resultado = anadir_factura_a_excel(
-        contenido_existente, cif_empresa=empresa["cif_nif"], nombre_empresa=empresa["nombre"],
-        periodo=periodo, factura=factura,
-    )
+    tipo, filas = clasificar_factura(factura, empresa["cif_nif"], empresa["nombre"])
+    if tipo is None:
+        resultado, nuevo_contenido, nombre_excel = {"ok": False, "motivo": filas}, None, None
+    else:   # un Excel solo de compras o solo de ventas, el que esté abierto
+        nombre_excel = tanda_abierta(tenant["tenant_id"], empresa["cif_nif"], periodo, tipo)["nombre"]
+        archivo_existente = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], nombre_excel)
+        contenido_existente = storage.descargar_archivo(archivo_existente.id) if archivo_existente else None
+        nuevo_contenido = anadir_filas_a_tanda(contenido_existente, tipo, filas, empresa["cif_nif"], empresa["nombre"], periodo)
+        resultado = {"ok": True, "tipo": tipo}
 
     if not resultado["ok"]:
         nuevo_nombre = nombre_archivo_destino(nombre_archivo, "REVISION", resultado["motivo"])
