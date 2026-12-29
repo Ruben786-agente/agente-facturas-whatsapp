@@ -80,6 +80,11 @@ def _cargar_excels(tenant_id, empresa, anio, trimestre):
         nombres.append(nombre_excel(empresa["cif_nif"], f"Trimestre {t} - {anio}"))
     for m in range(1, TRIMESTRES[trimestre][1] + 1):
         nombres.append(nombre_excel(empresa["cif_nif"], f"{MESES[m - 1]} {anio}"))
+    from basededatos import nombres_de_tandas
+    from periodo_fiscal import periodo_a_slug
+    slugs = {periodo_a_slug(PERIODO_UNICO)} | {periodo_a_slug(f"Trimestre {t} - {anio}") for t in range(1, trimestre + 1)} \
+        | {periodo_a_slug(f"{MESES[m - 1]} {anio}") for m in range(1, TRIMESTRES[trimestre][1] + 1)}
+    nombres += nombres_de_tandas(tenant_id, empresa["cif_nif"], slugs)   # los Excel por tanda siguen contando aunque ya estén importados
     contenidos = []
     for n in nombres:
         archivo = storage.buscar_archivo_por_nombre(empresa["carpeta_excel_id"], n)

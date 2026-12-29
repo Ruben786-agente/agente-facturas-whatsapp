@@ -234,3 +234,97 @@ def excel_contiene(contenido, num_factura, total):
                 except (TypeError, ValueError):
                     pass
     return False
+
+
+# ---------------------------------------------------------------------------
+# Excel por tanda: un archivo solo de compras o solo de ventas (una sola hoja), que se importa y se retira.
+# ---------------------------------------------------------------------------
+
+def clasificar_factura(factura, cif_empresa, nombre_empresa=""):
+    """(tipo, filas) si la factura se puede anotar; (None, motivo) si va a Revisión."""
+    return _procesa_una_factura(factura, cif_empresa, nombre_empresa)
+
+
+def anadir_filas_a_tanda(contenido_existente, tipo, filas, cif_empresa, nombre_empresa, periodo):
+    """Añade las filas de una factura al Excel de la tanda (una sola hoja, COMPRAS o VENTAS). Devuelve el contenido nuevo."""
+    if contenido_existente:
+        wb = load_workbook(BytesIO(contenido_existente))
+        ws = wb[tipo] if tipo in wb.sheetnames else wb.active
+    else:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = tipo
+        _escribe_hoja(ws, cif_empresa, nombre_empresa, periodo, [])
+    fila_destino = ws.max_row + 1
+    for fila in filas:
+        for col_idx, valor in enumerate(fila, start=1):
+            celda = _escribe_celda(ws, fila_destino, col_idx, valor)
+            if col_idx in FORMATOS_NUMERO:
+                celda.number_format = FORMATOS_NUMERO[col_idx]
+            if col_idx == COLUMNA_TEXTO_FACTURA:
+                celda.number_format = "@"
+        fila_destino += 1
+    buffer = BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
+def separar_por_tipo(contenido):
+    """De un Excel antiguo (COMPRAS y VENTAS en dos hojas) saca un archivo por cada tipo con filas: [(tipo, bytes)]."""
+    wb = load_workbook(BytesIO(contenido))
+    salida = []
+    for tipo in ("COMPRAS", "VENTAS"):
+        if tipo not in wb.sheetnames:
+            continue
+        origen = wb[tipo]
+        if not any(any(v not in (None, "") for v in fila) for fila in origen.iter_rows(min_row=4, values_only=True)):
+            continue
+        nuevo = Workbook()
+        destino = nuevo.active
+        destino.title = tipo
+        for fila in origen.iter_rows(min_row=1, values_only=False):
+            for celda in fila:
+                if celda.value is None:
+                    continue
+                c = destino.cell(row=celda.row, column=celda.column, value=celda.value)
+                c.number_format = celda.number_format
+                if isinstance(celda.value, str) and celda.value[:1] in ("=", "+", "-", "@"):
+                    c.data_type = "s"
+        for letra, ancho in ANCHOS_COLUMNA.items():
+            destino.column_dimensions[letra].width = ancho
+        b = BytesIO()
+        nuevo.save(b)
+        salida.append((tipo, b.getvalue()))
+    return salida
+
+
+def juntar_tandas(contenidos):
+    """Para convertir a otros programas: junta varios Excel de tanda [(tipo, bytes)] en uno con hojas COMPRAS y VENTAS (solo de uso interno)."""
+    wb = Workbook()
+    wb.remove(wb.active)
+    hojas = {}
+    for tipo, contenido in contenidos:
+        origen = load_workbook(BytesIO(contenido))
+        o = origen[tipo] if tipo in origen.sheetnames else origen.active
+        if tipo not in hojas:
+            hojas[tipo] = wb.create_sheet(tipo)
+            for fila in o.iter_rows(min_row=1, max_row=3):
+                for celda in fila:
+                    if celda.value is not None:
+                        hojas[tipo].cell(row=celda.row, column=celda.column, value=celda.value)
+        ws = hojas[tipo]
+        for fila in o.iter_rows(min_row=4, values_only=True):
+            if not any(v not in (None, "") for v in fila):
+                continue
+            destino = ws.max_row + 1
+            for col, v in enumerate(fila, start=1):
+                _escribe_celda(ws, destino, col, v)
+    for tipo in ("COMPRAS", "VENTAS"):
+        if tipo not in hojas:
+            ws = wb.create_sheet(tipo)
+            for col_idx, titulo in enumerate(CABECERAS, start=1):
+                ws.cell(row=3, column=col_idx, value=titulo)
+    wb._sheets.sort(key=lambda h: ("COMPRAS", "VENTAS").index(h.title))
+    b = BytesIO()
+    wb.save(b)
+    return b.getvalue()

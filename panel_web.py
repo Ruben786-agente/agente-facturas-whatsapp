@@ -8,12 +8,14 @@ de por medio -- solo números y una tabla de lo pendiente.
 import os
 from functools import wraps
 
+import logging
 from flask import Blueprint, request, redirect, session, render_template_string, url_for, get_flashed_messages
 
 from basededatos import (login_bloqueado, registrar_fallo_login, limpiar_fallos_login,
                          verificar_login, obtener_descartadas, obtener_resumen_panel, obtener_estado_conexiones, obtener_avisos, marcar_avisos_vistos, TIPOS_AVISO_INFORMATIVO)
 from estilo_web import acceso, eur, pagina
 
+log = logging.getLogger("panel_web")
 bp_panel = Blueprint("panel", __name__)
 bp_panel.add_app_template_filter(eur, "eur")
 
@@ -257,9 +259,21 @@ PLANTILLA_PANEL = pagina("Panel", """
             onclick="return confirm('Se devolverán a Entrada TODOS los archivos de la carpeta Tickets de {{ c.empresa }} y se quitarán sus tickets de la lista, para leerlos de nuevo. ¿Seguro?');">Volver a leer los tickets</button></form>{% endif %}</td>
         <td data-label="En revisión" class="num">{{ c.revision }}</td>
         <td data-label="Estado"><span class="estado {{ c.estado }}">{{ {"LISTO": "Listo para importar", "REVISAR": "Tiene pendientes", "SIN_FACTURAS": "Sin facturas"}[c.estado] }}</span></td>
-        <td data-label="Excel">{% if c.facturas %}<div class="acciones"><a class="btn principal" href="{{ url_for('revision.descargar_excel', cif=c.cif, periodo=c.periodo) }}">Descargar Excel</a>
+        <td data-label="Excel">{% if c.facturas %}<div class="acciones">
+          {% if c.abiertas %}<a class="btn principal" href="{{ url_for('revision.descargar_excel', cif=c.cif, periodo=c.periodo) }}">Descargar Excel nuevo</a>
+          {% elif c.excel_antiguo %}<a class="btn principal" href="{{ url_for('revision.descargar_excel', cif=c.cif, periodo=c.periodo) }}">Descargar Excel</a>{% endif %}
           <a class="btn" href="{{ url_for('revision.abrir_excel', cif=c.cif, periodo=c.periodo) }}" target="_blank" rel="noopener">Abrir carpeta</a>
-          <a class="btn" href="{{ url_for('revision.informe_comprobacion', cif=c.cif, clave=c.clave) }}">Informe</a></div>{% else %}<span class="sec">-</span>{% endif %}</td>
+          <a class="btn" href="{{ url_for('revision.informe_comprobacion', cif=c.cif, clave=c.clave) }}">Informe</a></div>
+          {% if c.abiertas %}<span class="sec">Nuevo: {{ c.abiertas|map(attribute="etiqueta")|join(" y ") }}. Al descargarlo se cierra y lo que llegue después irá a otro Excel.</span>{% endif %}
+          {% for t in c.descargadas %}<span class="sec">{{ t.etiqueta|capitalize }} descargado el {{ t.cerrada_txt }}:
+            <a href="{{ url_for('revision.descargar_tanda', tanda_id=t.id) }}">descargar otra vez</a>
+            <form class="en-linea aparte" method="post" action="{{ url_for('revision.tanda_importada', tanda_id=t.id) }}"><button class="btn discreto" type="submit"
+              onclick="return confirm('¿Ya lo ha importado? Desaparecerá de esta lista (el archivo sigue en su carpeta).');">Ya importado</button></form></span>{% endfor %}
+          {% if c.excel_antiguo %}<span class="sec">Excel acumulado de antes:
+            <form class="en-linea aparte" method="post" action="{{ url_for('revision.antiguo_importado') }}"><input type="hidden" name="cif" value="{{ c.cif }}"><input type="hidden" name="periodo" value="{{ c.periodo }}"><button class="btn discreto" type="submit"
+              onclick="return confirm('¿Ya lo ha importado? Desaparecerá de esta lista (el archivo sigue en su carpeta).');">Ya importado</button></form></span>{% endif %}
+          {% if c.al_dia %}<span class="sec">Todo importado.</span>{% endif %}
+        {% else %}<span class="sec">-</span>{% endif %}</td>
       </tr>
       {% endfor %}
     </table></div>
@@ -315,11 +329,35 @@ def logout():
     return redirect(url_for("panel.login"))
 
 
+def _anadir_estado_excel(tenant_id, clientes):
+    """A cada cliente del panel le añade el estado de sus Excel: abiertos (nuevos), descargados sin marcar como importados,
+    y si aún hay un Excel acumulado de antes sin marcar."""
+    from basededatos import tandas_pendientes, periodos_con_tandas, antiguos_importados
+    from periodo_fiscal import periodo_a_slug, periodo_efectivo
+    try:
+        pendientes, con_tandas, antiguos = tandas_pendientes(tenant_id), periodos_con_tandas(tenant_id), antiguos_importados(tenant_id)
+        for c in clientes:
+            slug = periodo_a_slug(periodo_efectivo(tenant_id, c["cif"], c["periodo"]))
+            grupo = pendientes.get((c["cif"], slug), [])
+            for t in grupo:
+                t["etiqueta"] = "compras" if t["tipo"] == "COMPRAS" else "ventas"
+                t["cerrada_txt"] = t["cerrada_en"].strftime("%d/%m") if t["cerrada_en"] else ""
+            c["abiertas"] = [t for t in grupo if t["cerrada_en"] is None]
+            c["descargadas"] = [t for t in grupo if t["cerrada_en"] is not None]
+            c["excel_antiguo"] = (c["cif"], slug) not in con_tandas and (c["cif"], slug) not in antiguos
+            c["al_dia"] = not grupo and not c["excel_antiguo"]
+    except Exception:
+        log.exception("No se pudo calcular el estado de los Excel del panel")
+        for c in clientes:
+            c.setdefault("abiertas", []); c.setdefault("descargadas", []); c.setdefault("excel_antiguo", True); c.setdefault("al_dia", False)
+
+
 @bp_panel.route("/panel")
 @login_requerido
 def panel():
     filtro = request.args.get("t", "").strip()
     datos = obtener_resumen_panel(session["tenant_id"], trimestre=filtro or None)
+    _anadir_estado_excel(session["tenant_id"], datos["clientes"])
     e = obtener_estado_conexiones(session["tenant_id"])
     aviso = e["correo_error"] or (None if e["almacenamiento"] else "Falta conectar OneDrive o Google Drive.") \
         or (None if e["correo"] else "Falta conectar su correo (Gmail u Outlook).")

@@ -63,3 +63,10 @@ def nombres_excel_posibles(cif_empresa: str, periodo: str) -> list:
         trimestre = (MESES.index(m.group(1))) // 3 + 1
         nombres.append(nombre_excel(cif_empresa, f"Trimestre {trimestre} - {m.group(2)}"))
     return nombres
+
+
+def nombre_tanda(tipo: str, cif_empresa: str, periodo: str, numero: int = 1) -> str:
+    """Nombre del Excel de una tanda: uno solo de compras o de ventas, para importarlo y quitarlo.
+    'Compras_B12345678_2026-10.xlsx'; si es la segunda tanda del mismo periodo, termina en '_2'."""
+    sufijo = "" if numero <= 1 else f"_{numero}"
+    return f"{'Compras' if tipo == 'COMPRAS' else 'Ventas'}_{cif_empresa}_{periodo_a_slug(periodo)}{sufijo}.xlsx"
